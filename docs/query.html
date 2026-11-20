@@ -41,6 +41,7 @@ query_display: "Query Detail"
     var chartNoteEl = document.getElementById('q-chart-note');
     var similarEl = document.getElementById('q-similar');
     var similarityNote = '';
+    var outages = [];
 
     function escapeHtml(s) {
         return String(s)
@@ -97,6 +98,7 @@ query_display: "Query Detail"
         })
         .then(function(config) {
             similarityNote = config.similarityNote || '';
+            outages = config.outages || [];
             // urlPrefix is either an absolute URL (chunks hosted on R2 or
             // another external Range-request-capable host) or a bare
             // filename prefix (chunks shipped in the Pages artifact under
@@ -300,6 +302,33 @@ query_display: "Query Detail"
             '<text x="' + (padL + 125) + '" y="12" font-size="11" fill="' + userColor
             + '" dominant-baseline="middle">Unique users</text>';
 
+        // Gray bands over days when data collection was down
+        var step = plotW / Math.max(n - 1, 1);
+        var outageRects = [];
+        outages.forEach(function(o) {
+            var first = -1, last = -1;
+            rows.forEach(function(r, i) {
+                if (r.date >= o[0] && r.date <= o[1]) {
+                    if (first < 0) first = i;
+                    last = i;
+                }
+            });
+            if (first < 0) return;
+            var x0 = Math.max(xPos(first) - step / 2, padL);
+            var x1 = Math.min(xPos(last) + step / 2, padL + plotW);
+            outageRects.push(
+                '<rect x="' + x0.toFixed(1) + '" y="' + padT + '" width="' + (x1 - x0).toFixed(1)
+                + '" height="' + plotH + '" fill="url(#outage-hatch)">'
+                + '<title>Data collection down ' + o[0] + ' to ' + o[1] + '</title></rect>'
+            );
+        });
+        if (outageRects.length) {
+            legend +=
+                '<rect x="' + (padL + 215) + '" y="6" width="20" height="12" fill="url(#outage-hatch)"/>' +
+                '<text x="' + (padL + 240) + '" y="12" font-size="11" fill="#666"'
+                + ' dominant-baseline="middle">Data collection down</text>';
+        }
+
         var hoverCircles = rows.map(function(r, i) {
             var x = xPos(i);
             var ys = yCount(r.search_count);
@@ -312,7 +341,13 @@ query_display: "Query Detail"
 
         return '<svg viewBox="0 0 ' + width + ' ' + height
             + '" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-width:' + width + 'px;">'
+            + '<defs><pattern id="outage-hatch" width="8" height="8" patternUnits="userSpaceOnUse"'
+            + ' patternTransform="rotate(45)">'
+            + '<rect width="8" height="8" fill="rgba(0,0,0,0.08)"/>'
+            + '<line x1="0" y1="0" x2="0" y2="8" stroke="#aaa" stroke-width="1"/>'
+            + '</pattern></defs>'
             + legend
+            + outageRects.join('')
             + yLabels.join('')
             + '<path d="' + searchArea + '" fill="rgba(51,51,51,0.06)" stroke="none"/>'
             + '<path d="' + searchLine + '" fill="none" stroke="' + searchColor + '" stroke-width="2"/>'

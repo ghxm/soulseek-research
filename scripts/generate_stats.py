@@ -517,8 +517,71 @@ CHART_LAYOUT = dict(
     yaxis=dict(gridcolor='#f2f2f2', linecolor='#ddd'),
 )
 
+OUTAGE_LABEL = 'Data collection down'
+OUTAGE_FILL = 'rgba(0, 0, 0, 0.08)'
 
-def create_daily_flow_chart(df: pd.DataFrame) -> go.Figure:
+
+def find_collection_outages(daily_stats: pd.DataFrame, last_day) -> List[tuple]:
+    """Return (start, end) date ranges of consecutive days with zero searches across all clients, up to last_day."""
+    if daily_stats.empty:
+        return []
+    totals = daily_stats.assign(date=pd.to_datetime(daily_stats['date'])).groupby('date')['search_count'].sum()
+    totals = totals.reindex(pd.date_range(totals.index.min(), last_day, freq='D'), fill_value=0)
+    outages = []
+    start = None
+    for day, count in totals.items():
+        if count == 0 and start is None:
+            start = day
+        elif count != 0 and start is not None:
+            outages.append((start.date(), (day - pd.Timedelta(days=1)).date()))
+            start = None
+    if start is not None:
+        outages.append((start.date(), totals.index[-1].date()))
+    return outages
+
+
+def add_outage_shading(fig: go.Figure, outages: List[tuple], dates: pd.Series, y_max) -> bool:
+    """Add hatched bands over outage days within the range of dates; return True if any were drawn.
+
+    Must be called before the data traces so the bands sit underneath them.
+    Fixes the y-axis to [0, 1.05 * y_max] so the bands span the full plot height.
+    """
+    x_min, x_max = dates.min(), dates.max()
+    half_day = pd.Timedelta(hours=12)
+    y_top = max(y_max, 1) * 1.05
+    xs, ys = [], []
+    for start, end in outages or []:
+        x0 = max(pd.Timestamp(start) - half_day, x_min)
+        x1 = min(pd.Timestamp(end) + half_day, x_max)
+        if x0 >= x1:
+            continue
+        xs += [x0, x1, x1, x0, x0, None]
+        ys += [0, 0, y_top, y_top, 0, None]
+    if not xs:
+        return False
+    fig.add_trace(go.Scatter(
+        x=xs, y=ys, mode='lines', fill='toself', line=dict(width=0),
+        fillcolor=OUTAGE_FILL,
+        fillpattern=dict(shape='/', fgcolor='#aaaaaa', bgcolor=OUTAGE_FILL, size=8, solidity=0.1),
+        name=OUTAGE_LABEL, hoverinfo='skip',
+    ))
+    fig.update_yaxes(range=[0, y_top])
+    return True
+
+
+OUTAGE_LEGEND = dict(orientation='h', yanchor='bottom', y=1.02, xanchor='right', x=1)
+
+
+def chart_date_range(df: pd.DataFrame, x_range: tuple = None) -> pd.DatetimeIndex:
+    """Daily calendar over x_range (start, end), or over the dates in df."""
+    if x_range is None:
+        dates = pd.to_datetime(df['date'])
+        x_range = (dates.min(), dates.max())
+    return pd.date_range(pd.Timestamp(x_range[0]), pd.Timestamp(x_range[1]), freq='D')
+
+
+def create_daily_flow_chart(df: pd.DataFrame, outages: List[tuple] = None,
+                            x_range: tuple = None) -> go.Figure:
     """Create line chart showing daily search flow per client"""
     fig = go.Figure()
     clients = df['client_id'].unique()
@@ -526,8 +589,8 @@ def create_daily_flow_chart(df: pd.DataFrame) -> go.Figure:
 
     # Full calendar range across all clients so days with zero collection
     # (client outages) render as 0 instead of being visually skipped.
-    dates = pd.to_datetime(df['date'])
-    full_range = pd.date_range(dates.min(), dates.max(), freq='D')
+    full_range = chart_date_range(df, x_range)
+    shaded = add_outage_shading(fig, outages, full_range.to_series(), df['search_count'].max())
 
     for i, client in enumerate(clients):
         # Reindex only the numeric column we plot -- client_id would be
@@ -546,6 +609,7 @@ def create_daily_flow_chart(df: pd.DataFrame) -> go.Figure:
             y=client_data['search_count'],
             mode='lines',
             name=client,
+            showlegend=len(clients) > 1,
             line=dict(width=1.5, color=greys[i % len(greys)])
         ))
 
@@ -555,16 +619,17 @@ def create_daily_flow_chart(df: pd.DataFrame) -> go.Figure:
         yaxis_title='Searches',
         hovermode='x unified',
         height=420,
-        showlegend=len(clients) > 1,
+        showlegend=len(clients) > 1 or shaded,
+        legend=OUTAGE_LEGEND,
     )
     fig.update_xaxes(rangeslider=dict(visible=True, thickness=0.06), type='date')
     return fig
 
 
-def create_daily_unique_users_chart(df: pd.DataFrame) -> go.Figure:
+def create_daily_unique_users_chart(df: pd.DataFrame, outages: List[tuple] = None,
+                                    x_range: tuple = None) -> go.Figure:
     """Create line chart showing daily unique users trend"""
-    dates = pd.to_datetime(df['date'])
-    full_range = pd.date_range(dates.min(), dates.max(), freq='D')
+    full_range = chart_date_range(df, x_range)
     df_filled = (
         df.assign(date=lambda d: pd.to_datetime(d['date']))
         .set_index('date')
@@ -574,6 +639,7 @@ def create_daily_unique_users_chart(df: pd.DataFrame) -> go.Figure:
         .reset_index()
     )
     fig = go.Figure()
+    shaded = add_outage_shading(fig, outages, df_filled['date'], df_filled['unique_users'].max())
 
     fig.add_trace(go.Scatter(
         x=df_filled['date'],
@@ -581,7 +647,9 @@ def create_daily_unique_users_chart(df: pd.DataFrame) -> go.Figure:
         mode='lines',
         line=dict(width=1.5, color='#333333'),
         fill='tozeroy',
-        fillcolor='rgba(51, 51, 51, 0.05)'
+        fillcolor='rgba(51, 51, 51, 0.05)',
+        name='Users',
+        showlegend=False,
     ))
 
     fig.update_layout(
@@ -590,6 +658,8 @@ def create_daily_unique_users_chart(df: pd.DataFrame) -> go.Figure:
         yaxis_title='Users',
         hovermode='x unified',
         height=380,
+        showlegend=shaded,
+        legend=OUTAGE_LEGEND,
     )
     fig.update_xaxes(rangeslider=dict(visible=True, thickness=0.06), type='date')
     return fig
@@ -664,7 +734,8 @@ def write_queries_db_file(top_queries: List[tuple], db_dir: str,
                           query_slug_map: Dict[str, str] = None,
                           query_daily: Iterable[tuple] = None,
                           query_similarities: Dict[str, list] = None,
-                          similarity_note: str = None):
+                          similarity_note: str = None,
+                          outages: List[tuple] = None):
     """Write query data to a chunked SQLite database for sql.js-httpvfs.
 
     Produces chunk files (queries_{id}.db.000, .001, ...) and a config JSON
@@ -807,6 +878,7 @@ def write_queries_db_file(top_queries: List[tuple], db_dir: str,
         config = _split_db_file(tmp_path, db_dir, chunk_prefix)
         if similarity_note:
             config['similarityNote'] = similarity_note
+        config['outages'] = [[s.isoformat(), e.isoformat()] for s, e in outages or []]
 
         # Write config JSON for sql.js-httpvfs. The config sits at a stable
         # path; query.html fetches it with cache: 'no-store' so the small
@@ -1255,7 +1327,8 @@ def generate_jekyll_data_files(periods: Dict[str, List[Dict]]):
         yaml.dump(weeks_data, f, default_flow_style=False, allow_unicode=True)
 
 
-def generate_all_time_page(conn, cutoff_date=None, query_slug_map=None, blacklist=None) -> str:
+def generate_all_time_page(conn, cutoff_date=None, query_slug_map=None, blacklist=None,
+                           outages=None) -> str:
     """Generate the all-time dashboard page using cumulative stats + materialized views"""
     print("  Computing all-time statistics from cumulative + live data...")
 
@@ -1278,14 +1351,15 @@ def generate_all_time_page(conn, cutoff_date=None, query_slug_map=None, blacklis
     print("  Loading chart data from materialized views...")
     daily_stats = get_daily_stats(conn, end_date=cutoff_date)
     daily_unique_users = get_daily_unique_users(conn, end_date=cutoff_date)
+    x_range = (daily_stats['date'].min(), cutoff_date.date()) if cutoff_date and not daily_stats.empty else None
     top_queries = get_top_queries(conn)
     if blacklist:
         top_queries = [q for q in top_queries if not is_blacklisted(q[0], blacklist)]
 
     # Create figures
     figures = {
-        'daily_flow': create_daily_flow_chart(daily_stats) if not daily_stats.empty else None,
-        'daily_unique_users': create_daily_unique_users_chart(daily_unique_users) if not daily_unique_users.empty else None,
+        'daily_flow': create_daily_flow_chart(daily_stats, outages, x_range) if not daily_stats.empty else None,
+        'daily_unique_users': create_daily_unique_users_chart(daily_unique_users, outages, x_range) if not daily_unique_users.empty else None,
         'top_queries': create_top_queries_chart(top_queries) if top_queries else None,
     }
 
@@ -1308,7 +1382,8 @@ def generate_all_time_page(conn, cutoff_date=None, query_slug_map=None, blacklis
 
 
 def generate_period_page(conn, period_type: str, period_info: Dict, cutoff_date=None,
-                         query_slug_map=None, blacklist=None) -> Optional[str]:
+                         query_slug_map=None, blacklist=None, outages=None,
+                         collection_start=None) -> Optional[str]:
     """Generate a dashboard page for a specific period"""
     period_label = period_info['label']
     period_id = period_info['id']
@@ -1329,14 +1404,15 @@ def generate_period_page(conn, period_type: str, period_info: Dict, cutoff_date=
     # Get chart data (using precomputed tables for top_queries)
     daily_stats = get_daily_stats(conn, start_date, end_date)
     daily_unique_users = get_daily_unique_users(conn, start_date, end_date)
+    x_range = (max(start_date.date(), collection_start or start_date.date()), end_date.date())
     top_queries = get_period_top_queries(conn, period_type, period_id)
     if blacklist:
         top_queries = [q for q in top_queries if not is_blacklisted(q[0], blacklist)]
 
     # Create figures
     figures = {
-        'daily_flow': create_daily_flow_chart(daily_stats) if not daily_stats.empty else None,
-        'daily_unique_users': create_daily_unique_users_chart(daily_unique_users) if not daily_unique_users.empty else None,
+        'daily_flow': create_daily_flow_chart(daily_stats, outages, x_range) if not daily_stats.empty else None,
+        'daily_unique_users': create_daily_unique_users_chart(daily_unique_users, outages, x_range) if not daily_unique_users.empty else None,
         'top_queries': create_top_queries_chart(top_queries) if top_queries else None,
     }
 
@@ -1841,6 +1917,11 @@ def main():
         periods = get_available_periods(conn, max_date=cutoff_date)
         print(f"Found {len(periods['months'])} months and {len(periods['weeks'])} weeks")
 
+        all_daily_stats = get_daily_stats(conn, end_date=cutoff_date)
+        collection_start = all_daily_stats['date'].min() if not all_daily_stats.empty else None
+        outages = find_collection_outages(all_daily_stats, cutoff_date.date())
+        print(f"Data collection outages: {', '.join(f'{s} to {e}' for s, e in outages) or 'none'}")
+
         # Generate Jekyll data files for navigation
         generate_jekyll_data_files(periods)
         print("Generated Jekyll navigation data files")
@@ -1951,6 +2032,7 @@ def main():
             query_daily=daily_cursor,
             query_similarities=query_similarities,
             similarity_note=similarity_note,
+            outages=outages,
         )
         daily_cursor.close()
 
@@ -1961,21 +2043,23 @@ def main():
         print("=" * 60)
         print("GENERATING ALL-TIME PAGE")
         print("=" * 60)
-        generate_all_time_page(conn, cutoff_date, query_slug_map, blacklist)
+        generate_all_time_page(conn, cutoff_date, query_slug_map, blacklist, outages)
 
         # Generate monthly pages
         for month in periods['months']:
             print("=" * 60)
             print(f"GENERATING MONTHLY PAGE: {month['label']}")
             print("=" * 60)
-            generate_period_page(conn, 'month', month, cutoff_date, query_slug_map, blacklist)
+            generate_period_page(conn, 'month', month, cutoff_date, query_slug_map, blacklist, outages,
+                                 collection_start)
 
         # Generate weekly pages
         for week in periods['weeks']:
             print("=" * 60)
             print(f"GENERATING WEEKLY PAGE: CW {week['label']}")
             print("=" * 60)
-            generate_period_page(conn, 'week', week, cutoff_date, query_slug_map, blacklist)
+            generate_period_page(conn, 'week', week, cutoff_date, query_slug_map, blacklist, outages,
+                                 collection_start)
 
         total_pages = 1 + len(periods['months']) + len(periods['weeks']) + len(query_slug_map)
         print("\n" + "=" * 60)
