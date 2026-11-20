@@ -519,24 +519,42 @@ CHART_LAYOUT = dict(
 
 OUTAGE_LABEL = 'Data collection down'
 OUTAGE_FILL = 'rgba(0, 0, 0, 0.08)'
+PARTIAL_DAY_RATIO = 0.6
 
 
 def find_collection_outages(daily_stats: pd.DataFrame, last_day) -> List[tuple]:
-    """Return (start, end) date ranges of consecutive days with zero searches across all clients, up to last_day."""
+    """Return (start, end) date ranges of data collection outages up to last_day.
+
+    An outage is a run of consecutive days with zero searches across all clients,
+    widened by the day before and the day after if that day is partial: below
+    PARTIAL_DAY_RATIO of the mean over the surrounding 29 days, zero days excluded.
+    """
     if daily_stats.empty:
         return []
     totals = daily_stats.assign(date=pd.to_datetime(daily_stats['date'])).groupby('date')['search_count'].sum()
     totals = totals.reindex(pd.date_range(totals.index.min(), last_day, freq='D'), fill_value=0)
-    outages = []
+    reference = totals.where(totals > 0).rolling(29, center=True, min_periods=1).mean()
+    partial = (totals > 0) & (totals < PARTIAL_DAY_RATIO * reference)
+
+    zero_runs = []
     start = None
     for day, count in totals.items():
         if count == 0 and start is None:
             start = day
         elif count != 0 and start is not None:
-            outages.append((start.date(), (day - pd.Timedelta(days=1)).date()))
+            zero_runs.append((start, day - pd.Timedelta(days=1)))
             start = None
     if start is not None:
-        outages.append((start.date(), totals.index[-1].date()))
+        zero_runs.append((start, totals.index[-1]))
+
+    one_day = pd.Timedelta(days=1)
+    outages = []
+    for start, end in zero_runs:
+        if partial.get(start - one_day, False):
+            start -= one_day
+        if partial.get(end + one_day, False):
+            end += one_day
+        outages.append((start.date(), end.date()))
     return outages
 
 
