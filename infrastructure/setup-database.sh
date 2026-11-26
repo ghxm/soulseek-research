@@ -188,6 +188,10 @@ cat > /usr/local/bin/weekly-archive.sh << 'ARCHIVE_SCRIPT'
 #!/bin/bash
 cd /opt/soulseek-research
 
+# Wait for the nightly refresh / weekly archive so they never run at the same time
+exec 9>/var/lock/soulseek-pipeline.lock
+flock 9
+
 # Build archive command
 DB_URL="postgresql://soulseek:${db_password}@localhost:5432/soulseek"
 
@@ -242,6 +246,10 @@ cat > /usr/local/bin/refresh-period-stats.sh << 'PERIOD_STATS_SCRIPT'
 # Runs daily at 1 AM UTC (after view refresh at midnight, before GitHub Actions at 6 AM)
 
 cd /opt/soulseek-research
+
+# Wait for the nightly refresh / weekly archive so they never run at the same time
+exec 9>/var/lock/soulseek-pipeline.lock
+flock 9
 
 DB_URL="postgresql://soulseek:$(grep DB_PASSWORD .env | cut -d= -f2)@localhost:5432/soulseek"
 

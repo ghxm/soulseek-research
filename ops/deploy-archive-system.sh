@@ -38,6 +38,10 @@ cat > /usr/local/bin/weekly-archive.sh << ARCHIVE_SCRIPT
 #!/bin/bash
 cd /opt/soulseek-research
 
+# Wait for the nightly refresh / weekly archive so they never run at the same time
+exec 9>/var/lock/soulseek-pipeline.lock
+flock 9
+
 # Build archive command
 DB_URL="postgresql://soulseek:${DB_PASSWORD}@localhost:5432/soulseek"
 
