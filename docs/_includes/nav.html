@@ -47,116 +47,65 @@
 
     <div class="query-search">
         <svg class="query-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-        <input type="text" id="query-search-input" placeholder="Loading search..." autocomplete="off" disabled>
+        <input type="text" id="query-search-input" placeholder="Search queries..." autocomplete="off">
         <div id="query-search-results" class="query-search-results"></div>
     </div>
 </nav>
 
+{% include query-db.html %}
 <script>
 (function() {
-    var index = null;
     var input = document.getElementById('query-search-input');
     var results = document.getElementById('query-search-results');
     var baseUrl = '{{ site.baseurl }}';
     var debounceTimer;
+    var searchId = 0;
 
-    // IndexedDB cache: persists across page navigations, invalidates daily (dashboard regenerates at 6 AM UTC)
-    var DB_NAME = 'querySearchCache';
-    var STORE_NAME = 'json';
-
-    function cacheKey() {
-        // Cache is valid for the current UTC date
-        return new Date().toISOString().slice(0, 10);
-    }
-
-    function openCache() {
-        return new Promise(function(resolve, reject) {
-            var req = indexedDB.open(DB_NAME, 1);
-            req.onupgradeneeded = function() { req.result.createObjectStore(STORE_NAME); };
-            req.onsuccess = function() { resolve(req.result); };
-            req.onerror = function() { reject(req.error); };
-        });
-    }
-
-    function getFromCache(db, key) {
-        return new Promise(function(resolve) {
-            var tx = db.transaction(STORE_NAME, 'readonly');
-            var req = tx.objectStore(STORE_NAME).get(key);
-            req.onsuccess = function() { resolve(req.result || null); };
-            req.onerror = function() { resolve(null); };
-        });
-    }
-
-    function putInCache(db, key, data) {
-        var tx = db.transaction(STORE_NAME, 'readwrite');
-        var store = tx.objectStore(STORE_NAME);
-        store.clear(); // remove old dates
-        store.put(data, key);
-    }
-
-    function onReady(data) {
-        index = data;
-        window._queryIndex = data;
-        input.disabled = false;
-        input.placeholder = 'Search queries...';
-    }
-
-    // Load: try cache first, fall back to fetch
-    openCache().then(function(db) {
-        var key = cacheKey();
-        return getFromCache(db, key).then(function(cached) {
-            if (cached) {
-                onReady(cached);
-                return;
-            }
-            return fetch(baseUrl + '/queries/index.json')
-                .then(function(r) { return r.json(); })
-                .then(function(data) {
-                    putInCache(db, key, data);
-                    onReady(data);
-                });
-        });
-    }).catch(function() {
-        // IndexedDB unavailable (private browsing etc) -- fetch directly
-        fetch(baseUrl + '/queries/index.json')
-            .then(function(r) { return r.json(); })
-            .then(onReady);
-    });
+    // Remove the search index that earlier versions of the site cached in the browser
+    try { indexedDB.deleteDatabase('querySearchCache'); } catch (e) {}
 
     function escapeHtml(s) {
         return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
     }
 
+    function showMessage(text) {
+        results.innerHTML = '<div class="query-search-empty">' + text + '</div>';
+        results.style.display = 'block';
+    }
+
     function search(term) {
-        if (!term) { results.style.display = 'none'; return; }
-        if (!index) return;
-        var lower = term.toLowerCase();
-        var matches = [];
-        for (var i = 0; i < index.length && matches.length < 12; i++) {
-            if (index[i].q.indexOf(lower) !== -1) matches.push(index[i]);
-        }
-        if (matches.length === 0) {
-            results.innerHTML = '<div class="query-search-empty">No queries found</div>';
-            results.style.display = 'block';
-            return;
-        }
+        var id = ++searchId;
+        if (QueryDb.words(term).length === 0) { results.style.display = 'none'; return; }
+        showMessage('Searching...');
+        QueryDb.search(term, 12).then(function(matches) {
+            if (id !== searchId) return;
+            if (matches.length === 0) { showMessage('No queries found'); return; }
+            showMatches(matches);
+        }).catch(function(err) {
+            if (id !== searchId) return;
+            showMessage('Search is unavailable right now');
+            if (window.console) console.error('Query search error:', err);
+        });
+    }
+
+    function showMatches(matches) {
         var html = '';
         for (var j = 0; j < matches.length; j++) {
             var m = matches[j];
-            if (m.s) {
-                html += '<a href="' + baseUrl + '/query.html?q=' + m.s + '" class="query-search-item">'
-                    + '<span class="query-search-name">' + escapeHtml(m.q) + '</span>'
+            if (m.slug) {
+                html += '<a href="' + baseUrl + '/query.html?q=' + m.slug + '" class="query-search-item">'
+                    + '<span class="query-search-name">' + escapeHtml(m.query) + '</span>'
                     + '<span class="query-search-meta">'
-                    + m.u.toLocaleString() + ' users, '
-                    + m.t.toLocaleString() + ' total searches'
+                    + m.unique_users.toLocaleString() + ' users, '
+                    + m.total_searches.toLocaleString() + ' total searches'
                     + '</span>'
                     + '</a>';
             } else {
                 html += '<div class="query-search-item query-search-nopage">'
-                    + '<span class="query-search-name">' + escapeHtml(m.q) + '</span>'
+                    + '<span class="query-search-name">' + escapeHtml(m.query) + '</span>'
                     + '<span class="query-search-meta">'
-                    + m.u.toLocaleString() + ' users, '
-                    + m.t.toLocaleString() + ' total searches'
+                    + m.unique_users.toLocaleString() + ' users, '
+                    + m.total_searches.toLocaleString() + ' total searches'
                     + ' &mdash; not enough data'
                     + '</span>'
                     + '</div>';
@@ -166,9 +115,13 @@
         results.style.display = 'block';
     }
 
+    // Open the database when the box gets focus so it is ready for the first search
+    input.addEventListener('focus', function() {
+        QueryDb.open().catch(function() {});
+    });
     input.addEventListener('input', function() {
         clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(function() { search(input.value.trim()); }, 150);
+        debounceTimer = setTimeout(function() { search(input.value); }, 200);
     });
     document.addEventListener('click', function(e) {
         if (!e.target.closest('.query-search')) results.style.display = 'none';

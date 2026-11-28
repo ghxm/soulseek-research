@@ -25,7 +25,6 @@ query_display: "Query Detail"
     <a href="{{ site.baseurl }}/">Back to dashboard</a>
 </div>
 
-<script src="{{ site.baseurl }}/assets/sqljs/sqljs-httpvfs.js"></script>
 <script>
 (function() {
     'use strict';
@@ -62,58 +61,13 @@ query_display: "Query Detail"
         return;
     }
 
-    var workerUrl = baseUrl + '/assets/sqljs/sqlite.worker.js';
-    var wasmUrl = baseUrl + '/assets/sqljs/sql-wasm.wasm';
-    var configUrl = baseUrl + '/data/queries_all_config.json';
+    var rowsToObjects = QueryDb.rows;
 
-    // sql.js-httpvfs can return either column-name-keyed objects
-    // ([{rank: 3, query: 'x', ...}]) or the raw sql.js shape
-    // ([{columns: ['rank', ...], values: [[3, 'x', ...]]}]). Normalize both
-    // to objects so call sites don't have to care.
-    function rowsToObjects(result) {
-        if (!result || result.length === 0) return [];
-        var first = result[0];
-        if (first && first.columns && Array.isArray(first.values)) {
-            var cols = first.columns;
-            return first.values.map(function(vals) {
-                var obj = {};
-                for (var i = 0; i < cols.length; i++) obj[cols[i]] = vals[i];
-                return obj;
-            });
-        }
-        return result;
-    }
-
-    // The chunks are content-addressed (queries_all.<hash>.db.NNN) so
-    // Fastly can never serve a stale chunk for a current URL. The small
-    // config JSON sits at a stable path though, so we must bypass both
-    // browser cache (cache: 'no-store') AND Fastly's edge cache (unique
-    // query string per request) to make sure the bootstrap reflects the
-    // latest build's chunk hash.
-    var configFetchUrl = configUrl + '?t=' + Date.now();
-    fetch(configFetchUrl, { cache: 'no-store' })
-        .then(function(r) {
-            if (!r.ok) throw new Error('Failed to load config (HTTP ' + r.status + ')');
-            return r.json();
-        })
-        .then(function(config) {
-            similarityNote = config.similarityNote || '';
-            outages = config.outages || [];
-            // urlPrefix is either an absolute URL (chunks hosted on R2 or
-            // another external Range-request-capable host) or a bare
-            // filename prefix (chunks shipped in the Pages artifact under
-            // /data/). Prepend baseUrl + /data/ only in the latter case.
-            if (!/^https?:\/\//.test(config.urlPrefix)) {
-                config.urlPrefix = baseUrl + '/data/' + config.urlPrefix;
-            }
-            return SqliteHttpvfs.createDbWorker(
-                [{ from: 'inline', config: config }],
-                workerUrl,
-                wasmUrl
-            );
-        })
-        .then(function(worker) {
-            return renderQuery(worker.db, qParam);
+    QueryDb.open()
+        .then(function(db) {
+            similarityNote = QueryDb.config.similarityNote || '';
+            outages = QueryDb.config.outages || [];
+            return renderQuery(db, qParam);
         })
         .catch(function(err) {
             showError('Failed to load query data: ' + (err && err.message ? err.message : err));

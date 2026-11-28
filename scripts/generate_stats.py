@@ -9,8 +9,9 @@ import hashlib
 import json
 import os
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
+from html import escape
 from typing import List, Dict, Any, Iterable, Optional
 
 import psycopg2
@@ -400,108 +401,16 @@ def slugify_query(query: str) -> str:
     return f"{slug}-{hash_suffix}" if slug else hash_suffix
 
 
-def create_svg_line_chart(daily_data: List[tuple]) -> str:
-    """Create an inline SVG line chart with dual Y-axes for searches and unique users.
+# Share of all queries above which a word counts as common for the search
+COMMON_WORD_SHARE = 0.025
 
-    Args:
-        daily_data: List of (date, search_count, unique_users) tuples, sorted by date
 
-    Returns:
-        SVG string
+def query_words(query: str) -> set:
+    """Split a query into lowercase words of letters and digits for the search index.
+
+    docs/_includes/query-db.html splits typed search terms the same way.
     """
-    if not daily_data or len(daily_data) < 2:
-        return '<p style="color: #999;">Not enough data for chart</p>'
-
-    # Chart dimensions - extra right padding for second Y-axis
-    width, height = 800, 320
-    pad_left, pad_right, pad_top, pad_bottom = 60, 60, 40, 50
-
-    plot_w = width - pad_left - pad_right
-    plot_h = height - pad_top - pad_bottom
-
-    dates = [d[0] for d in daily_data]
-    counts = [d[1] for d in daily_data]
-    users = [d[2] for d in daily_data]
-    max_count = max(counts) if counts else 1
-    max_users = max(users) if users else 1
-    n = len(dates)
-
-    search_color = '#333'
-    user_color = '#b04040'
-
-    # Scale functions
-    def x_pos(i):
-        return pad_left + (i / max(n - 1, 1)) * plot_w
-
-    def y_count(val):
-        return pad_top + plot_h - (val / max(max_count, 1)) * plot_h
-
-    def y_user(val):
-        return pad_top + plot_h - (val / max(max_users, 1)) * plot_h
-
-    # Build search line path
-    search_pts = [(x_pos(i), y_count(counts[i])) for i in range(n)]
-    search_line = 'M ' + ' L '.join(f'{x:.1f},{y:.1f}' for x, y in search_pts)
-    search_area = search_line + f' L {search_pts[-1][0]:.1f},{pad_top + plot_h:.1f} L {search_pts[0][0]:.1f},{pad_top + plot_h:.1f} Z'
-
-    # Build users line path
-    user_pts = [(x_pos(i), y_user(users[i])) for i in range(n)]
-    user_line = 'M ' + ' L '.join(f'{x:.1f},{y:.1f}' for x, y in user_pts)
-
-    # X-axis labels (show ~8 labels evenly spaced)
-    x_labels = []
-    label_count = min(8, n)
-    for i in range(label_count):
-        idx = int(i * (n - 1) / max(label_count - 1, 1))
-        x = x_pos(idx)
-        label = dates[idx].strftime('%b %d') if hasattr(dates[idx], 'strftime') else str(dates[idx])
-        x_labels.append(f'<text x="{x:.1f}" y="{height - 5}" text-anchor="middle" font-size="11" fill="#999">{label}</text>')
-
-    # Left Y-axis labels (searches, 5 ticks)
-    y_labels = []
-    for i in range(5):
-        val = int(max_count * i / 4)
-        y = y_count(val)
-        y_labels.append(f'<text x="{pad_left - 8}" y="{y:.1f}" text-anchor="end" font-size="11" fill="{search_color}" dominant-baseline="middle">{val:,}</text>')
-        y_labels.append(f'<line x1="{pad_left}" y1="{y:.1f}" x2="{width - pad_right}" y2="{y:.1f}" stroke="#eee" stroke-width="1"/>')
-
-    # Right Y-axis labels (users, 5 ticks)
-    for i in range(5):
-        val = int(max_users * i / 4)
-        y = y_user(val)
-        y_labels.append(f'<text x="{width - pad_right + 8}" y="{y:.1f}" text-anchor="start" font-size="11" fill="{user_color}" dominant-baseline="middle">{val:,}</text>')
-
-    # Legend (top of chart)
-    legend = (
-        f'<line x1="{pad_left}" y1="12" x2="{pad_left + 20}" y2="12" stroke="{search_color}" stroke-width="2"/>'
-        f'<text x="{pad_left + 25}" y="12" font-size="11" fill="{search_color}" dominant-baseline="middle">Searches</text>'
-        f'<line x1="{pad_left + 100}" y1="12" x2="{pad_left + 120}" y2="12" stroke="{user_color}" stroke-width="2" stroke-dasharray="4,3"/>'
-        f'<text x="{pad_left + 125}" y="12" font-size="11" fill="{user_color}" dominant-baseline="middle">Unique users</text>'
-    )
-
-    # Hover-sensitive overlay circles (larger hit area, both values in tooltip)
-    hover_circles = []
-    for i in range(n):
-        x = x_pos(i)
-        # Place circle on search line
-        _, y_s = search_pts[i]
-        date_str = dates[i].strftime('%Y-%m-%d') if hasattr(dates[i], 'strftime') else str(dates[i])
-        hover_circles.append(
-            f'<circle cx="{x:.1f}" cy="{y_s:.1f}" r="8" fill="transparent" style="cursor:pointer">'
-            f'<title>{date_str}: {counts[i]:,} searches, {users[i]:,} unique users</title></circle>'
-        )
-
-    svg = f'''<svg viewBox="0 0 {width} {height}" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-width:{width}px;">
-  {legend}
-  {''.join(y_labels)}
-  <path d="{search_area}" fill="rgba(51,51,51,0.06)" stroke="none"/>
-  <path d="{search_line}" fill="none" stroke="{search_color}" stroke-width="2"/>
-  <path d="{user_line}" fill="none" stroke="{user_color}" stroke-width="1.5" stroke-dasharray="4,3"/>
-  {''.join(x_labels)}
-  {''.join(hover_circles)}
-</svg>'''
-
-    return svg
+    return set(re.findall(r'[^\W_]+', query.lower()))
 
 
 # Shared Plotly layout for the dashboard charts
@@ -723,30 +632,6 @@ def create_top_queries_chart(top_queries: List[tuple], limit: int = 25) -> go.Fi
     return fig
 
 
-def write_queries_data_file(top_queries: List[tuple], data_file_path: str,
-                            query_slug_map: Dict[str, str] = None):
-    """Write query data + slug map to an external JSON file for lazy loading.
-
-    Args:
-        top_queries: List of (query, unique_users, total_searches) tuples
-        data_file_path: Path to write the JSON file (e.g. docs/data/queries_all.json)
-        query_slug_map: Optional dict mapping query_normalized -> slug
-    """
-    all_data = []
-    for i, (query, users, searches) in enumerate(top_queries, 1):
-        all_data.append([i, query, users, searches])
-
-    if query_slug_map:
-        table_queries = {q[0] for q in top_queries}
-        filtered_slugs = {q: s for q, s in query_slug_map.items() if q in table_queries}
-    else:
-        filtered_slugs = {}
-
-    os.makedirs(os.path.dirname(data_file_path), exist_ok=True)
-    with open(data_file_path, 'w', encoding='utf-8') as f:
-        json.dump({'data': all_data, 'slugs': filtered_slugs}, f, separators=(',', ':'))
-
-
 def write_queries_db_file(top_queries: List[tuple], db_dir: str,
                           data_file_id: str,
                           query_slug_map: Dict[str, str] = None,
@@ -772,6 +657,10 @@ def write_queries_db_file(top_queries: List[tuple], db_dir: str,
             table is added (used by /query.html).
         similarity_note: Optional text shown above the similar-queries list
             (data coverage and computation date), shipped in the config JSON.
+        outages: Optional list of (start, end) dates of data collection outages,
+            shipped in the config JSON.
+
+    The config JSON also lists the common words the search leaves out (commonWords).
     """
     import sqlite3 as sqlite3_mod
     import tempfile
@@ -818,16 +707,28 @@ def write_queries_db_file(top_queries: List[tuple], db_dir: str,
         # Slug lookup index (lets /query.html?q=<slug> do an indexed SELECT)
         conn.execute('CREATE INDEX idx_queries_slug ON queries(slug)')
 
-        # Word index for prefix search via B-tree (works with any SQLite build,
-        # unlike FTS5 which fails with sql.js-httpvfs's HTTP VFS)
-        conn.execute('CREATE TABLE word_index (word TEXT NOT NULL, rank INTEGER NOT NULL)')
+        # Word index for the search boxes (works with any SQLite build, unlike
+        # FTS5 which fails with sql.js-httpvfs's HTTP VFS). Stored as one B-tree
+        # ordered by (word, rank), so the matches of a word are adjacent and
+        # come out most popular first.
+        conn.execute('''CREATE TABLE word_index (
+            word TEXT NOT NULL,
+            rank INTEGER NOT NULL,
+            PRIMARY KEY (word, rank)
+        ) WITHOUT ROWID''')
         word_rows = []
         for i, (query, _, _) in enumerate(top_queries, 1):
-            for w in set(query.lower().split()):
-                if w:
-                    word_rows.append((w, i))
+            for w in query_words(query):
+                word_rows.append((w, i))
+        word_rows.sort()
         conn.executemany('INSERT INTO word_index VALUES (?, ?)', word_rows)
-        conn.execute('CREATE INDEX idx_word ON word_index(word)')
+        # Words in more than COMMON_WORD_SHARE of all queries; the search leaves
+        # them out when other words are typed, because reading their long lists
+        # costs megabytes
+        word_counts = Counter(w for w, _ in word_rows)
+        common_words = sorted(w for w, n in word_counts.items()
+                              if n > COMMON_WORD_SHARE * len(top_queries))
+        del word_rows, word_counts
 
         # Per-query daily stats (for the daily-activity chart on /query.html)
         if query_daily is not None:
@@ -897,6 +798,7 @@ def write_queries_db_file(top_queries: List[tuple], db_dir: str,
         if similarity_note:
             config['similarityNote'] = similarity_note
         config['outages'] = [[s.isoformat(), e.isoformat()] for s, e in outages or []]
+        config['commonWords'] = common_words
 
         # Write config JSON for sql.js-httpvfs. The config sits at a stable
         # path; query.html fetches it with cache: 'no-store' so the small
@@ -939,25 +841,37 @@ def _split_db_file(db_path: str, output_dir: str, prefix: str,
     }
 
 
-def create_queries_data_table(top_queries: List[tuple], data_json_url: str) -> str:
-    """Create a searchable HTML table with lazy-loaded JSON data.
-
-    Data is fetched on first interaction (not on page load) to keep
-    initial page loads fast. Reuses the nav search index when available.
+def create_queries_data_table(top_queries: List[tuple], query_slug_map: Dict[str, str] = None,
+                              search_count: int = None, limit: int = 100) -> str:
+    """Create the top queries table as static HTML.
 
     Args:
-        top_queries: List of (query, unique_users, total_searches) tuples (for count only)
-        data_json_url: URL path to the external JSON data file
+        top_queries: List of (query, unique_users, total_searches) tuples, most popular first
+        query_slug_map: Optional dict mapping query_normalized -> slug; rows with a slug
+            link to /query.html
+        search_count: Number of queries in the query SQLite. When given, the table gets a
+            search box that looks queries up there (see docs/_includes/query-db.html).
+        limit: Number of rows to show
 
     Returns:
-        HTML string with interactive table and search
+        HTML string
     """
-    total_count = len(top_queries)
+    rows = []
+    for i, (query, users, searches) in enumerate(top_queries[:limit], 1):
+        # Braces are escaped so Jekyll's Liquid never interprets query text
+        name = escape(query, quote=False).replace('{', '&#123;').replace('}', '&#125;')
+        slug = query_slug_map.get(query) if query_slug_map else None
+        cell = (f'<a href="{{{{ site.baseurl }}}}/query.html?q={slug}" class="query-link">{name}</a>'
+                if slug else name)
+        rows.append(f'<tr><td class="rank-col">{i}</td><td class="query-col">{cell}</td>'
+                    f'<td class="users-col">{users:,}</td><td class="searches-col">{searches:,}</td></tr>')
+    rows_html = '\n                    '.join(rows)
 
-    return f'''
-    <div class="queries-table-container">
-        <div class="table-header">
-            <h3>Complete Query Dataset ({total_count:,} queries)</h3>
+    shown = len(rows)
+    if search_count is not None:
+        note = (f'Showing the top {shown:,}. Search covers the {search_count:,} queries '
+                f'with 35 or more unique users.')
+        controls = '''
             <div class="table-controls">
                 <input
                     type="text"
@@ -965,12 +879,20 @@ def create_queries_data_table(top_queries: List[tuple], data_json_url: str) -> s
                     class="table-search-input"
                     placeholder="Search queries..."
                     autocomplete="off"
-                    disabled
                 />
-            </div>
-            <div class="search-results" id="search_results">
-                Loading query data...
-            </div>
+            </div>'''
+        script = QUERIES_TABLE_SEARCH_JS
+    else:
+        note = (f'Showing the top {shown:,} of {len(top_queries):,} queries '
+                f'with 5 or more unique users in this period.')
+        controls = ''
+        script = ''
+
+    return f'''
+    <div class="queries-table-container">
+        <div class="table-header">
+            <h3>Top queries</h3>{controls}
+            <div class="search-results" id="search_results">{note}</div>
         </div>
 
         <div class="table-scroll-container">
@@ -984,255 +906,201 @@ def create_queries_data_table(top_queries: List[tuple], data_json_url: str) -> s
                     </tr>
                 </thead>
                 <tbody id="content_area">
-                    <tr><td colspan="4" class="loading-cell">Loading...</td></tr>
+                    {rows_html}
                 </tbody>
             </table>
         </div>
     </div>
+{script}{QUERIES_TABLE_CSS}'''
 
+
+# Search box of the all-time table: looks queries up in the query SQLite
+QUERIES_TABLE_SEARCH_JS = '''
     <script>
-    (function() {{
-        var baseUrl = '{{{{ site.baseurl }}}}';
-        var dataUrl = baseUrl + '/{data_json_url}';
-        var totalCount = {total_count};
-
+    (function() {
+        var baseUrl = '{{ site.baseurl }}';
         var searchInput = document.getElementById('table_search');
         var resultsDiv = document.getElementById('search_results');
         var tbody = document.getElementById('content_area');
-        var allData = null;
-        var slugMap = {{}};
+        var topRows = tbody.innerHTML;
+        var topNote = resultsDiv.textContent;
+        var maxResults = 50;
         var debounceTimer = null;
+        var searchId = 0;
 
-        function escapeHtml(s) {{
+        function escapeHtml(s) {
             return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        }}
+        }
 
-        function renderRows(data, start, count) {{
-            if (!data || data.length === 0) {{
+        function renderRows(rows) {
+            if (rows.length === 0) {
                 tbody.innerHTML = '<tr><td colspan="4" class="loading-cell">No results found</td></tr>';
                 return;
-            }}
-            var end = Math.min(start + count, data.length);
-            var html = '';
-            for (var i = start; i < end; i++) {{
-                var item = data[i];
-                var rank = item[0];
-                var query = item[1];
-                var users = item[2];
-                var searches = item[3];
-                var queryEscaped = escapeHtml(query);
-                var slug = slugMap[query];
-                var queryCell = slug
-                    ? '<a href="' + baseUrl + '/query.html?q=' + slug + '" class="query-link">' + queryEscaped + '</a>'
-                    : queryEscaped;
-                html += '<tr>' +
-                    '<td class="rank-col">' + rank + '</td>' +
-                    '<td class="query-col">' + queryCell + '</td>' +
-                    '<td class="users-col">' + users.toLocaleString() + '</td>' +
-                    '<td class="searches-col">' + searches.toLocaleString() + '</td>' +
+            }
+            tbody.innerHTML = rows.map(function(r) {
+                var name = escapeHtml(r.query);
+                var cell = r.slug
+                    ? '<a href="' + baseUrl + '/query.html?q=' + r.slug + '" class="query-link">' + name + '</a>'
+                    : name;
+                return '<tr>' +
+                    '<td class="rank-col">' + r.rank + '</td>' +
+                    '<td class="query-col">' + cell + '</td>' +
+                    '<td class="users-col">' + r.unique_users.toLocaleString('en-US') + '</td>' +
+                    '<td class="searches-col">' + r.total_searches.toLocaleString('en-US') + '</td>' +
                     '</tr>';
-            }}
-            tbody.innerHTML = html;
-        }}
+            }).join('');
+        }
 
-        function onDataReady(json) {{
-            allData = json.data;
-            slugMap = json.slugs || {{}};
-            searchInput.disabled = false;
-            searchInput.placeholder = 'Search queries...';
-            renderRows(allData, 0, 100);
-            resultsDiv.textContent = 'Showing top 100 of ' + allData.length.toLocaleString() + ' queries';
-        }}
+        // Open the database when the box gets focus so it is ready for the first search
+        searchInput.addEventListener('focus', function() {
+            QueryDb.open().catch(function() {});
+        });
 
-        // Load with IndexedDB cache (persists across pages, invalidates daily)
-        var cacheKey = dataUrl + ':' + new Date().toISOString().slice(0, 10);
-        var DB_NAME = 'querySearchCache';
-        var STORE_NAME = 'json';
-
-        function openCache() {{
-            return new Promise(function(resolve, reject) {{
-                var req = indexedDB.open(DB_NAME, 1);
-                req.onupgradeneeded = function() {{ req.result.createObjectStore(STORE_NAME); }};
-                req.onsuccess = function() {{ resolve(req.result); }};
-                req.onerror = function() {{ reject(req.error); }};
-            }});
-        }}
-
-        openCache().then(function(db) {{
-            var tx = db.transaction(STORE_NAME, 'readonly');
-            var req = tx.objectStore(STORE_NAME).get(cacheKey);
-            req.onsuccess = function() {{
-                if (req.result) {{
-                    onDataReady(req.result);
-                    return;
-                }}
-                fetch(dataUrl)
-                    .then(function(r) {{ return r.json(); }})
-                    .then(function(json) {{
-                        var wtx = db.transaction(STORE_NAME, 'readwrite');
-                        wtx.objectStore(STORE_NAME).put(json, cacheKey);
-                        onDataReady(json);
-                    }})
-                    .catch(function(err) {{
-                        resultsDiv.textContent = 'Failed to load query data';
-                        console.error('Query data load error:', err);
-                    }});
-            }};
-        }}).catch(function() {{
-            // IndexedDB unavailable -- fetch directly
-            fetch(dataUrl)
-                .then(function(r) {{ return r.json(); }})
-                .then(onDataReady)
-                .catch(function(err) {{
-                    resultsDiv.textContent = 'Failed to load query data';
-                    console.error('Query data load error:', err);
-                }});
-        }});
-
-        searchInput.addEventListener('input', function() {{
-            if (!allData) return;
+        searchInput.addEventListener('input', function() {
             clearTimeout(debounceTimer);
-            debounceTimer = setTimeout(function() {{
-                var term = searchInput.value.toLowerCase().trim();
-                if (!term) {{
-                    renderRows(allData, 0, 100);
-                    resultsDiv.textContent = 'Showing top 100 of ' + allData.length.toLocaleString() + ' queries';
+            debounceTimer = setTimeout(function() {
+                var term = searchInput.value;
+                var id = ++searchId;
+                if (QueryDb.words(term).length === 0) {
+                    tbody.innerHTML = topRows;
+                    resultsDiv.textContent = topNote;
                     return;
-                }}
-                var filtered = allData.filter(function(item) {{
-                    return item[1].indexOf(term) !== -1;
-                }});
-                renderRows(filtered, 0, 200);
-                resultsDiv.textContent = filtered.length >= 200
-                    ? 'Showing first 200 of ' + filtered.length.toLocaleString() + ' matches'
-                    : 'Showing ' + filtered.length.toLocaleString() + ' matching queries';
-            }}, 200);
-        }});
-    }})();
+                }
+                resultsDiv.textContent = 'Searching...';
+                QueryDb.search(term, maxResults).then(function(rows) {
+                    if (id !== searchId) return;
+                    renderRows(rows);
+                    resultsDiv.textContent = rows.length >= maxResults
+                        ? 'Showing the first ' + maxResults + ' matches'
+                        : 'Showing ' + rows.length.toLocaleString('en-US') + ' matching queries';
+                }).catch(function(err) {
+                    if (id !== searchId) return;
+                    resultsDiv.textContent = 'Search is unavailable right now';
+                    console.error('Query search error:', err);
+                });
+            }, 250);
+        });
+    })();
     </script>
+'''
 
+QUERIES_TABLE_CSS = '''
     <style>
-        .queries-table-container {{
+        .queries-table-container {
             margin: 24px 0;
             background: white;
-        }}
+        }
 
-        .table-header {{
+        .table-header {
             padding: 16px 0 12px;
             background: white;
             border-bottom: 1px solid #eee;
-        }}
+        }
 
-        .table-header h3 {{
+        .table-header h3 {
             margin: 0 0 15px 0;
             color: #222;
             font-size: 14px;
             font-weight: 600;
-        }}
+        }
 
-        .table-controls {{
+        .table-controls {
             display: flex;
             gap: 10px;
             margin-bottom: 10px;
-        }}
+        }
 
-        .table-search-input {{
+        .table-search-input {
             flex: 1;
             padding: 10px 15px;
             font-size: 15px;
             border: 1px solid #ccc;
             border-radius: 3px;
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
-        }}
+        }
 
-        .table-search-input:focus {{
+        .table-search-input:focus {
             outline: none;
             border-color: #666;
             background: #fff;
-        }}
+        }
 
-        .table-search-input:disabled {{
-            background: #f0f0f0;
-            color: #999;
-            cursor: wait;
-        }}
-
-        .search-results {{
+        .search-results {
             font-size: 14px;
             color: #666;
             font-style: italic;
-        }}
+        }
 
-        .loading-cell {{
+        .loading-cell {
             text-align: center;
             padding: 40px 15px;
             color: #999;
             font-style: italic;
-        }}
+        }
 
-        .table-scroll-container {{
+        .table-scroll-container {
             max-height: 600px;
             overflow-y: auto;
             position: relative;
-        }}
+        }
 
-        .queries-table {{
+        .queries-table {
             width: 100%;
             border-collapse: collapse;
             font-size: 14px;
-        }}
+        }
 
-        .queries-table thead {{
+        .queries-table thead {
             position: sticky;
             top: 0;
             background: white;
             z-index: 10;
-        }}
+        }
 
-        .queries-table th {{
+        .queries-table th {
             padding: 12px 15px;
             text-align: left;
             font-weight: 500;
             color: #666;
             border-bottom: 1px solid #ddd;
-        }}
+        }
 
-        .queries-table td {{
+        .queries-table td {
             padding: 10px 15px;
             border-bottom: 1px solid #f2f2f2;
-        }}
+        }
 
-        .queries-table tbody tr:hover {{
+        .queries-table tbody tr:hover {
             background: #f9f9f9;
-        }}
+        }
 
-        .rank-col {{
+        .rank-col {
             width: 80px;
             text-align: right;
             color: #999;
-        }}
+        }
 
-        .query-col {{
+        .query-col {
             min-width: 300px;
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
-        }}
+        }
 
-        .query-link {{
+        .query-link {
             color: #333;
             text-decoration: none;
             border-bottom: 1px solid #ccc;
-        }}
+        }
 
-        .query-link:hover {{
+        .query-link:hover {
             color: #000;
             border-color: #333;
-        }}
+        }
 
-        .users-col, .searches-col {{
+        .users-col, .searches-col {
             width: 120px;
             text-align: right;
             font-variant-numeric: tabular-nums;
-        }}
+        }
     </style>
     '''
 
@@ -1346,7 +1214,7 @@ def generate_jekyll_data_files(periods: Dict[str, List[Dict]]):
 
 
 def generate_all_time_page(conn, cutoff_date=None, query_slug_map=None, blacklist=None,
-                           outages=None) -> str:
+                           outages=None, search_count=None) -> str:
     """Generate the all-time dashboard page using cumulative stats + materialized views"""
     print("  Computing all-time statistics from cumulative + live data...")
 
@@ -1386,9 +1254,9 @@ def generate_all_time_page(conn, cutoff_date=None, query_slug_map=None, blacklis
     if article_content:
         print("  Using article mode for all-time page")
         sections = parse_article_sections(article_content)
-        html = generate_article_html_with_jekyll(stats, figures, sections, top_queries_data=top_queries, query_slug_map=query_slug_map, data_file_id='all')
+        html = generate_article_html_with_jekyll(stats, figures, sections, top_queries_data=top_queries, query_slug_map=query_slug_map, search_count=search_count)
     else:
-        html = generate_period_html(stats, figures, 'all', None, top_queries_data=top_queries, query_slug_map=query_slug_map, data_file_id='all')
+        html = generate_period_html(stats, figures, 'all', None, top_queries_data=top_queries, query_slug_map=query_slug_map, search_count=search_count)
 
     output_file = "docs/index.html"
     os.makedirs(os.path.dirname(output_file), exist_ok=True)
@@ -1435,7 +1303,7 @@ def generate_period_page(conn, period_type: str, period_info: Dict, cutoff_date=
     }
 
     # Generate HTML
-    html = generate_period_html(stats, figures, period_type, period_info, top_queries_data=top_queries, query_slug_map=query_slug_map, data_file_id=period_info['id'])
+    html = generate_period_html(stats, figures, period_type, period_info, top_queries_data=top_queries, query_slug_map=query_slug_map)
 
     # Determine output path
     if period_type == 'week':
@@ -1454,7 +1322,7 @@ def generate_period_page(conn, period_type: str, period_info: Dict, cutoff_date=
 def generate_article_html_with_jekyll(stats: Dict, figures: Dict[str, go.Figure],
                                       sections: List[Dict[str, Any]], top_queries_data: List[tuple] = None,
                                       query_slug_map: Dict[str, str] = None,
-                                      data_file_id: str = 'all') -> str:
+                                      search_count: int = None) -> str:
     """Generate article mode HTML with Jekyll front matter"""
     front_matter = "---\nlayout: dashboard\nperiod: all\ntitle: All Time Statistics\n---\n\n"
 
@@ -1464,9 +1332,7 @@ def generate_article_html_with_jekyll(stats: Dict, figures: Dict[str, go.Figure]
             # For top_queries, combine chart + table
             if name == 'top_queries' and top_queries_data:
                 chart_part = fig.to_html(full_html=False, include_plotlyjs=False)
-                data_json_url = f'data/queries_{data_file_id}.json'
-                write_queries_data_file(top_queries_data, f'docs/{data_json_url}', query_slug_map)
-                table_part = create_queries_data_table(top_queries_data, data_json_url)
+                table_part = create_queries_data_table(top_queries_data, query_slug_map, search_count)
                 chart_html[name] = f'{chart_part}\n{table_part}'
             else:
                 chart_html[name] = fig.to_html(full_html=False, include_plotlyjs=False)
@@ -1529,7 +1395,7 @@ def generate_period_html(stats: Dict, figures: Dict[str, go.Figure],
                          period_type: str, period_info: Optional[Dict] = None,
                          top_queries_data: List[tuple] = None,
                          query_slug_map: Dict[str, str] = None,
-                         data_file_id: str = 'all') -> str:
+                         search_count: int = None) -> str:
     """Generate HTML for a period page with Jekyll front matter"""
     if period_type == 'all':
         front_matter = "---\nlayout: dashboard\nperiod: all\ntitle: All Time Statistics\n---\n\n"
@@ -1547,9 +1413,7 @@ def generate_period_html(stats: Dict, figures: Dict[str, go.Figure],
             # For top_queries, combine chart + table
             if name == 'top_queries' and top_queries_data:
                 chart_part = fig.to_html(full_html=False, include_plotlyjs=False)
-                data_json_url = f'data/queries_{data_file_id}.json'
-                write_queries_data_file(top_queries_data, f'docs/{data_json_url}', query_slug_map)
-                table_part = create_queries_data_table(top_queries_data, data_json_url)
+                table_part = create_queries_data_table(top_queries_data, query_slug_map, search_count)
                 chart_html[name] = f'{chart_part}\n{table_part}'
             else:
                 chart_html[name] = fig.to_html(full_html=False, include_plotlyjs=False)
@@ -1678,239 +1542,6 @@ def read_query_similarities(conn, eligible_queries: set):
     return dict(similarities), note
 
 
-def build_similar_queries_html(query_norm: str, query_similarities: Dict[str, list],
-                               slug_map: Dict[str, str]) -> str:
-    """Build HTML for the 'Users who searched this also searched' section.
-
-    Returns empty string if no similar queries exist for this query.
-    """
-    similar = query_similarities.get(query_norm)
-    if not similar:
-        return ''
-
-    items = []
-    for sim_query, score, shared_users in similar:
-        sim_slug = slug_map.get(sim_query)
-        sim_escaped = (sim_query
-                       .replace('&', '&amp;')
-                       .replace('<', '&lt;')
-                       .replace('>', '&gt;')
-                       .replace('"', '&quot;'))
-        pct = f"{score * 100:.0f}%"
-
-        if sim_slug:
-            link = f'<a href="{{{{ site.baseurl }}}}/query.html?q={sim_slug}">{sim_escaped}</a>'
-        else:
-            link = sim_escaped
-
-        items.append(
-            f'<li>{link} '
-            f'<span class="sim-meta">{pct} similar, {shared_users:,} shared users</span></li>'
-        )
-
-    return f'''<div class="similar-queries">
-<h2>Users who searched this also searched <span style="font-weight: normal; font-size: 14px; color: #999;">(last 90 days)</span></h2>
-<ul>
-{"".join(items)}
-</ul>
-</div>'''
-
-
-def generate_query_pages(conn, cutoff_date=None, query_similarities=None,
-                         blacklist=None) -> Dict[str, str]:
-    """Generate individual query detail pages with SVG charts.
-
-    Args:
-        conn: Database connection
-        cutoff_date: Exclude data after this date
-        query_similarities: Dict mapping query -> [(similar_query, score, shared_users), ...]
-        blacklist: List of lowercase fnmatch patterns to exclude
-
-    Returns:
-        Dict mapping query_normalized -> slug for linking
-    """
-    if query_similarities is None:
-        query_similarities = {}
-    cursor = conn.cursor()
-
-    # Fetch all daily data from query_daily_stats
-    if cutoff_date:
-        cursor.execute("""
-            SELECT query_normalized, date, search_count, unique_users
-            FROM query_daily_stats
-            WHERE date <= %s
-            ORDER BY query_normalized, date
-        """, (cutoff_date.date(),))
-    else:
-        cursor.execute("""
-            SELECT query_normalized, date, search_count, unique_users
-            FROM query_daily_stats
-            ORDER BY query_normalized, date
-        """)
-
-    all_rows = cursor.fetchall()
-    cursor.close()
-
-    if not all_rows:
-        print("  No query daily stats data found")
-        return {}
-
-    # Group by query_normalized
-    query_daily = defaultdict(list)
-    for query_norm, date, search_count, unique_users in all_rows:
-        query_daily[query_norm].append((date, search_count, unique_users))
-
-    # Remove blacklisted queries
-    if blacklist:
-        before = len(query_daily)
-        query_daily = {q: v for q, v in query_daily.items()
-                       if not is_blacklisted(q, blacklist)}
-        print(f"  Blacklist removed {before - len(query_daily)} queries from detail pages")
-
-    print(f"  Found daily data for {len(query_daily)} queries")
-
-    # Fetch all-time stats per query from period_top_queries
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT query_normalized, unique_users, total_searches
-        FROM period_top_queries
-        WHERE period_type = 'all_time' AND period_id = 'all_time'
-          AND unique_users >= 35
-    """)
-    query_stats = {row[0]: {'unique_users': row[1], 'total_searches': row[2]} for row in cursor.fetchall()}
-    cursor.close()
-
-    # Generate pages
-    os.makedirs('docs/queries', exist_ok=True)
-
-    # Pre-build slug map so we can link between similar query pages
-    slug_map = {q: slugify_query(q) for q in query_daily}
-    count = 0
-
-    for query_norm, daily_data in query_daily.items():
-        slug = slug_map[query_norm]
-
-        stats = query_stats.get(query_norm, {'unique_users': 0, 'total_searches': 0})
-        first_seen = daily_data[0][0]
-        last_seen = daily_data[-1][0]
-        total_days = len(daily_data)
-
-        # Display name: capitalize first letter of each word for readability
-        display_name = query_norm
-
-        # Generate SVG chart
-        svg_chart = create_svg_line_chart(daily_data)
-
-        # Format dates
-        first_str = first_seen.strftime('%Y-%m-%d') if hasattr(first_seen, 'strftime') else str(first_seen)
-        last_str = last_seen.strftime('%Y-%m-%d') if hasattr(last_seen, 'strftime') else str(last_seen)
-
-        # Escape HTML in query display
-        display_escaped = (display_name
-                           .replace('&', '&amp;')
-                           .replace('<', '&lt;')
-                           .replace('>', '&gt;')
-                           .replace('"', '&quot;'))
-
-        content = f'''---
-layout: query
-query_display: "{display_escaped}"
----
-
-<div class="breadcrumb">
-    <a href="{{{{ site.baseurl }}}}/">All Time</a> / Query Detail
-</div>
-
-<h1>{display_escaped}</h1>
-
-<div class="stats-grid">
-    <div class="stat-card">
-        <h3>Unique Users</h3>
-        <div class="value">{stats["unique_users"]:,}</div>
-        <div class="label">All-time unique searchers</div>
-    </div>
-    <div class="stat-card">
-        <h3>Total Searches</h3>
-        <div class="value">{stats["total_searches"]:,}</div>
-        <div class="label">All-time search events</div>
-    </div>
-    <div class="stat-card">
-        <h3>First Seen</h3>
-        <div class="value">{first_str}</div>
-    </div>
-    <div class="stat-card">
-        <h3>Last Seen</h3>
-        <div class="value">{last_str}</div>
-    </div>
-    <div class="stat-card">
-        <h3>Active Days</h3>
-        <div class="value">{total_days:,}</div>
-        <div class="label">Days with at least 1 search</div>
-    </div>
-</div>
-
-<h2>Daily Search Activity</h2>
-<div class="chart-container">
-    {svg_chart}
-</div>
-<p style="font-size: 12px; color: #999; margin-top: 8px;">Unique users are counted per day based on distinct (hashed) usernames. A user searching the same query multiple times in one day counts once for that day. All dates are in UTC.</p>
-
-{build_similar_queries_html(query_norm, query_similarities, slug_map)}
-
-<div class="back-link">
-    <a href="{{{{ site.baseurl }}}}/">Back to dashboard</a>
-</div>
-'''
-
-        output_file = f"docs/queries/{slug}.html"
-        with open(output_file, 'w', encoding='utf-8') as f:
-            f.write(content)
-
-        count += 1
-        if count % 500 == 0:
-            print(f"  Generated {count}/{len(query_daily)} query pages...")
-
-    print(f"  Generated {count} query pages in docs/queries/")
-
-    write_query_search_index(conn, slug_map, blacklist)
-    return slug_map
-
-
-def write_query_search_index(conn, slug_map: Dict[str, str], blacklist: List[str] = None) -> None:
-    """Write docs/queries/index.json for the nav search-as-you-type box.
-
-    Lists all all-time queries with their unique_users / total_searches. Entries
-    that have a slug get an 's' field so the nav can deep-link to /query.html?q=<slug>.
-    """
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT query_normalized, unique_users, total_searches
-        FROM period_top_queries
-        WHERE period_type = 'all_time' AND period_id = 'all_time'
-    """)
-    all_queries = cursor.fetchall()
-    cursor.close()
-
-    search_index = []
-    for query_norm, unique_users, total_searches in all_queries:
-        if blacklist and is_blacklisted(query_norm, blacklist):
-            continue
-        entry = {
-            'q': query_norm,
-            'u': unique_users,
-            't': total_searches,
-        }
-        if query_norm in slug_map:
-            entry['s'] = slug_map[query_norm]
-        search_index.append(entry)
-    search_index.sort(key=lambda x: x['u'], reverse=True)
-    os.makedirs('docs/queries', exist_ok=True)
-    with open('docs/queries/index.json', 'w', encoding='utf-8') as f:
-        json.dump(search_index, f, separators=(',', ':'), ensure_ascii=False)
-    page_count = sum(1 for e in search_index if 's' in e)
-    print(f"  Wrote search index ({len(search_index)} queries, {page_count} with detail pages)")
-
-
 def main():
     """Main execution using materialized views"""
     print("Connecting to PostgreSQL database...")
@@ -1991,9 +1622,8 @@ def main():
         print(f"  {len(eligible_queries)} eligible queries")
         query_similarities, similarity_note = read_query_similarities(conn, eligible_queries)
 
-        # Build slug map + SQLite for client-side query detail pages
-        # (replaces the static-HTML generate_query_pages flow; see docs/query.html
-        # which reads ?q=<slug> and queries this SQLite via sql.js-httpvfs)
+        # Build slug map + SQLite for client-side query detail pages and search
+        # (docs/query.html reads ?q=<slug> and queries this SQLite via sql.js-httpvfs)
         print("=" * 60)
         print("BUILDING QUERY DETAIL SQLITE")
         print("=" * 60)
@@ -2016,7 +1646,6 @@ def main():
         del daily_queries
 
         # Top queries with 35+ users define which rows go into the SQLite for /query.html.
-        # We pull from period_top_queries (same source generate_query_pages used).
         cursor = conn.cursor()
         cursor.execute("""
             SELECT query_normalized, unique_users, total_searches
@@ -2054,14 +1683,12 @@ def main():
         )
         daily_cursor.close()
 
-        # Nav search-as-you-type index (small JSON, deep-links into /query.html)
-        write_query_search_index(conn, query_slug_map, blacklist)
-
         # Generate all-time page (uses cumulative stats + materialized views)
         print("=" * 60)
         print("GENERATING ALL-TIME PAGE")
         print("=" * 60)
-        generate_all_time_page(conn, cutoff_date, query_slug_map, blacklist, outages)
+        generate_all_time_page(conn, cutoff_date, query_slug_map, blacklist, outages,
+                               search_count=len(detail_top_queries))
 
         # Generate monthly pages
         for month in periods['months']:
