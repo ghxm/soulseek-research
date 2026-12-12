@@ -222,19 +222,48 @@ chmod +x /usr/local/bin/weekly-archive.sh
 cat > /usr/local/bin/refresh-views.sh << 'REFRESH_SCRIPT'
 #!/bin/bash
 # Refresh materialized views for stats generation
-# Runs daily at 4 AM UTC (before 5 AM GitHub Actions run)
+# Runs daily at midnight UTC (before period stats at 1 AM)
+#
+# mv_daily_search_tuples is dropped and committed before it is recreated, so the
+# rebuild needs disk space for one copy only. If the CREATE fails the view is
+# missing until the next night, and the period stats and archive fail loudly.
+# mv_daily_stats is small enough for REFRESH CONCURRENTLY.
 
 cd /opt/soulseek-research
 
 DB_CONTAINER=$(docker-compose -f database.yml ps -q database)
 
-# Refresh views concurrently (allows reads during refresh)
+docker exec $DB_CONTAINER psql -U soulseek -d soulseek -v ON_ERROR_STOP=1 -c "
+DROP MATERIALIZED VIEW IF EXISTS mv_daily_search_tuples;
+" && docker exec $DB_CONTAINER psql -U soulseek -d soulseek -v ON_ERROR_STOP=1 -c "
+BEGIN;
+CREATE MATERIALIZED VIEW mv_daily_search_tuples AS
+SELECT date(timestamp) AS date,
+       username,
+       lower(trim(query)) AS query_normalized,
+       count(*) AS search_count
+FROM searches
+GROUP BY date(timestamp), username, lower(trim(query));
+CREATE UNIQUE INDEX idx_mv_daily_search_tuples_unique
+ON mv_daily_search_tuples (date, username, query_normalized);
+COMMIT;
+"
+
+if [ $? -eq 0 ]; then
+    echo "$(date): mv_daily_search_tuples recreated" >> /var/log/soulseek-views.log
+else
+    echo "$(date): ERROR recreating mv_daily_search_tuples" >> /var/log/soulseek-views.log
+fi
+
 docker exec $DB_CONTAINER psql -U soulseek -d soulseek -c "
-REFRESH MATERIALIZED VIEW CONCURRENTLY mv_daily_search_tuples;
 REFRESH MATERIALIZED VIEW CONCURRENTLY mv_daily_stats;
 "
 
-echo "$(date): Materialized views refreshed" >> /var/log/soulseek-views.log
+if [ $? -eq 0 ]; then
+    echo "$(date): mv_daily_stats refreshed" >> /var/log/soulseek-views.log
+else
+    echo "$(date): ERROR refreshing mv_daily_stats" >> /var/log/soulseek-views.log
+fi
 REFRESH_SCRIPT
 
 chmod +x /usr/local/bin/refresh-views.sh
